@@ -10,25 +10,33 @@ from importlib.metadata import version
 from math import log
 from pathlib import Path
 
-import _bootstrap  # noqa: F401  Configure Ubuntu before loading Torch and Triton.
-
-# isort: split
 import torch
 import triton
-from bench_utils import attention_fp32, cuda_bench, load_capture, quality
 from torch.nn.attention import SDPBackend, sdpa_kernel
 
+from benchmarks.attention.config import CAPTURE, LAB
+from benchmarks.attention.dashboard import local_history
+from benchmarks.attention.diagnostics.error_sweep import add_comparisons, finalize
+from benchmarks.attention.metrics import (
+    attention_fp32,
+    cuda_bench,
+    graph_cases,
+    load_capture,
+    quality,
+)
 from kernels.attention._common import GROUPS, PAGE, PAGES, D, DecodeBuffers
 from kernels.attention._pages import PageBuffers, build_index
-from kernels.attention.fixed import fixed
-from kernels.attention.flashattention_base import flashattention_base
-from kernels.attention.pilot64 import pilot64
+from kernels.attention.ablations.fixed import fixed
+from kernels.attention.ablations.pilot64 import pilot64
+from kernels.attention.ablations.refine_all import refine_all
+from kernels.attention.ablations.replay_counts import replay_counts
+from kernels.attention.dense.flashattention_base import flashattention_base
+from kernels.attention.dense.torch_flash import torch_flash
+from kernels.attention.dense.triton_dense import triton_dense
 from kernels.attention.progressive import FEEDBACK_THRESHOLD, progressive
-from kernels.attention.refine_all import refine_all
-from kernels.attention.replay_counts import replay_counts
-from kernels.attention.sparse import sparse
-from kernels.attention.torch_flash import torch_flash
-from kernels.attention.triton_dense import triton_dense
+from kernels.attention.sparse.block_sparse import sparse
+from kernels.attention.sparse.quest import Quest
+from kernels.attention.sparse.sparq import SparQ
 
 
 def selected_reference(q, k, v, meta, order, counts, sparse):
@@ -59,12 +67,48 @@ def selected_reference(q, k, v, meta, order, counts, sparse):
     return out.reshape_as(q)
 
 
+def check_sparse_baselines(q, k, v, ref, cases, results, opts):
+    """Check selected-token attention independently of the Triton gather."""
+    quest = Quest(q, k, v, opts.splits, opts.warps)
+    sparq = SparQ(q, k, v, opts.splits, opts.warps)
+    query = q.float().reshape(GROUPS, 2, D)
+    keys, values = (t[0].transpose(0, 1).float() for t in (k, v))
+    for name, run, tokens in (
+        ("Quest", partial(quest, opts.quest_tokens), opts.quest_tokens),
+        (
+            "SparQ",
+            partial(sparq, opts.sparq_tokens, opts.sparq_channels),
+            opts.sparq_tokens,
+        ),
+    ):
+        cases[name] = run
+        out = run()
+        row = results[name] = quality(out, ref)
+        if name == "Quest":
+            pages = quest.select(tokens)
+            p = quest.page_size
+            ids = (pages[..., None] * p + torch.arange(p, device=q.device)).flatten(1)
+            row["page_size"] = p
+        else:
+            ids, prob = sparq.select(tokens, opts.sparq_channels)
+            row["channels"] = opts.sparq_channels
+        idx = ids[..., None].expand(-1, -1, D)
+        scores = query @ keys.gather(1, idx).mT / D**0.5
+        expected = scores.softmax(-1) @ values.gather(1, idx)
+        if name == "SparQ":
+            mass = prob.gather(2, ids[:, None].expand(-1, 2, -1)).sum(-1, True)
+            expected = mass * expected + (1 - mass) * values.mean(1, True)
+        check = quality(out, expected.view_as(q))
+        assert check["worst_head_pct"] < 0.1, (name, check)
+        row.update(
+            selected_check=check, tokens=tokens, exact_kv_pct=100 * tokens / k.size(1)
+        )
+
+
 @torch.inference_mode()
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument(
-        "--capture", type=Path, default=Path.home() / "progress32/second/layer13.pt"
-    )
+    parser.add_argument("--capture", type=Path, default=CAPTURE)
     parser.add_argument("--output", type=Path)
     parser.add_argument("--repeats", type=int, default=24)
     parser.add_argument("--warmup", type=int, default=6)
@@ -84,8 +128,26 @@ def main():
     parser.add_argument(
         "--extra", action="store_true", help="Include sparse and fixed-budget controls"
     )
+    parser.add_argument("--quest-tokens", type=int, default=25696)
+    parser.add_argument("--sparq-tokens", type=int, default=6144)
+    parser.add_argument("--sparq-channels", type=int, default=72)
+    parser.add_argument(
+        "--cuda-graph",
+        action="store_true",
+        help="Capture each complete forward before timing",
+    )
     parser.add_argument("--check-only", action="store_true")
     opts = parser.parse_args()
+    if opts.extra and not (opts.output or opts.check_only or opts.dense_only):
+        opts.output = LAB / "extended.json"
+    if opts.extra:
+        for tokens in (opts.quest_tokens, opts.sparq_tokens):
+            if tokens % PAGE or tokens < PAGE * opts.splits or tokens > PAGE * PAGES:
+                parser.error(
+                    f"Choose a token budget divisible by {PAGE} in [{PAGE * opts.splits}, {PAGE * PAGES}]"
+                )
+        if not 1 <= opts.sparq_channels <= D:
+            parser.error(f"Choose 1 to {D} SparQ channels")
     torch.set_float32_matmul_precision("highest")
     q, k, v, _ = load_capture(opts.capture)
     ref = attention_fp32(q, k, v)
@@ -123,6 +185,7 @@ def main():
         "dtype": str(q.dtype),
         "splits": opts.splits,
         "warps": opts.warps,
+        "cuda_graph": opts.cuda_graph,
         "threshold": opts.threshold,
         "repeats": opts.repeats,
         "warmup": opts.warmup,
@@ -176,8 +239,14 @@ def main():
                     pages=used.tolist(),
                     exact_kv_pct=100 * used.float().mean().item() / op.pages,
                 )
+            if opts.extra:
+                check_sparse_baselines(q, k, v, ref, cases, results, opts)
+                add_comparisons(
+                    q, k, v, op, ref, cases, report, opts, selected_reference
+                )
         if not opts.check_only:
-            timings = cuda_bench(cases, **bench_options)
+            timed = graph_cases(cases) if opts.cuda_graph else cases
+            timings = cuda_bench(timed, **bench_options)
             for name, timing in timings.items():
                 results[name].update(timing)
             if not opts.dense_only:
@@ -192,6 +261,7 @@ def main():
                 op.used, counts
             )
 
+    finalize(report)
     print(f"{'Method':<17} {'Median us':>10} {'Exact KV':>10} {'L2 error':>10}")
     for name, row in results.items():
         timing = f"{row['median_us']:.1f}" if "median_us" in row else "check"
@@ -210,6 +280,9 @@ def main():
     if opts.output:
         opts.output.parent.mkdir(exist_ok=True, parents=True)
         opts.output.write_text(json.dumps(report, indent=2) + "\n")
+    if opts.extra and not (opts.check_only or opts.dense_only):
+        if history := local_history():
+            history.publish(q, k, v, meta, op, ref, report, opts)
 
 
 if __name__ == "__main__":

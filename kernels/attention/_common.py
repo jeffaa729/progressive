@@ -33,12 +33,14 @@ def online_page(q, k, v, m, z, a):
 
 @triton.jit
 def _combine(S, g, h: tl.constexpr, D: tl.constexpr, SPLITS: tl.constexpr):
-    r = tl.arange(0, SPLITS)
+    r = tl.arange(0, triton.next_power_of_2(SPLITS))
     d = tl.arange(0, D)
     base = S + (g * 2 + h) * SPLITS * (D + 2)
-    m = tl.load(base + r)
-    z = tl.load(base + SPLITS + r)
-    a = tl.load(base + 2 * SPLITS + r[:, None] * D + d[None, :])
+    m = tl.load(base + r, r < SPLITS, -float("inf"))
+    z = tl.load(base + SPLITS + r, r < SPLITS, 0.0)
+    a = tl.load(
+        base + 2 * SPLITS + r[:, None] * D + d[None, :], (r < SPLITS)[:, None], 0.0
+    )
     scale = tl.exp(m - tl.max(m, 0))
     return tl.sum(a * scale[:, None], 0) / tl.sum(z * scale, 0)
 
@@ -88,9 +90,9 @@ class DecodeBuffers:
     """Reusable buffers for sequential calls on one CUDA stream."""
 
     def __init__(self, q, k, v, splits=8, warps=2):
-        assert splits in (1, 2, 4, 8, 16, 32, 64)
+        assert 1 <= splits <= 64 and k.size(1) % (PAGE * splits) == 0
         assert q.shape == (1, 1, 16, D)
-        assert k.shape == v.shape == (1, PAGES * PAGE, GROUPS, D)
+        assert k.shape == v.shape == (1, k.size(1), GROUPS, D)
         assert all(
             t.device == q.device
             and t.is_cuda
@@ -100,7 +102,8 @@ class DecodeBuffers:
         )
         self.splits = splits
         self.warps = warps
-        self.pages = PAGES // splits
+        self.pages = k.size(1) // (PAGE * splits)
+        assert self.pages >= 16 and self.pages & (self.pages - 1) == 0
         self.out = torch.empty_like(q)
         self.parts = torch.empty(
             (GROUPS, 2, splits, D + 2), device=q.device, dtype=torch.float32

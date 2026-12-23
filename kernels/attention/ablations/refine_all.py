@@ -1,17 +1,17 @@
-"""Fixed-budget refinement of a coarse attention estimate.
+"""Full refinement control for progressive attention.
 
-Divide the total exact-page budget across KV ranges and refine the
-highest-ranked pages. The remaining pages retain their coarse estimates.
+Build the same coarse estimate and ranking, then refine every page.
+The result targets dense attention and exposes the cost of decomposition.
 """
 
 import triton
 import triton.language as tl
 
-from ._pages import begin, publish, traverse
+from .._pages import begin, publish, traverse
 
 
 @triton.jit
-def _fixed(
+def _refine_all(
     Q,
     K,
     V,
@@ -21,7 +21,6 @@ def _fixed(
     META,
     TMP,
     USED,
-    LIMIT: tl.constexpr,
     P: tl.constexpr,
     D: tl.constexpr,
     SPLITS: tl.constexpr,
@@ -29,11 +28,10 @@ def _fixed(
     g = tl.program_id(0) % 8
     split = tl.program_id(0) // 8
     ctx, state = begin(Q, META, TMP, g, split, SPLITS, P, D, False)
-    limit = LIMIT // SPLITS + (split < LIMIT % SPLITS).to(tl.int32)
+    limit = tl.full([], P, tl.int32)
     state = traverse(K, V, g, split, ctx, state, limit, P, D, SPLITS, False)
     publish(OUT, PARTS, DONE, USED, g, split, state, limit, D, SPLITS)
 
 
-def fixed(buffers, limit=600):
-    assert buffers.splits <= limit <= buffers.splits * buffers.pages
-    return buffers.launch(_fixed, limit)
+def refine_all(buffers):
+    return buffers.launch(_refine_all)

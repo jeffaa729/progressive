@@ -8,7 +8,7 @@ and the final CTA merges the partial results in the same launch.
 import triton
 import triton.language as tl
 
-from ._common import D, finish, online_page
+from .._common import D, finish, online_page
 
 
 @triton.jit

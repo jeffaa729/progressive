@@ -8,6 +8,24 @@ import statistics
 import torch
 
 
+def graph_cases(cases):
+    """Keep online selection inside each graph and check its first replay."""
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    graphs = {}
+    with torch.cuda.stream(stream):
+        for name, run in cases.items():
+            expected = run().clone()
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph, stream=stream):
+                result = run()
+            graph.replay()
+            torch.testing.assert_close(result, expected, rtol=1e-3, atol=1e-4)
+            graphs[name] = graph.replay
+    torch.cuda.current_stream().wait_stream(stream)
+    return graphs
+
+
 def percentile(series, pct):
     a = sorted(series)
     k = (len(a) - 1) * pct / 100

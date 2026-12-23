@@ -4,8 +4,12 @@ import os
 import sys
 from pathlib import Path
 
-entry = Path(__file__).resolve().with_name("bench.py")
-if sys.argv and Path(sys.argv[0]).resolve() == entry and sys.prefix == sys.base_prefix:
+entry = Path(__file__).resolve()
+if (
+    sys.argv
+    and Path(sys.argv[0]).resolve().parent == entry.parent
+    and sys.prefix == sys.base_prefix
+):
     python = Path.home() / ".local/share/progressive-attention/venv/bin/python"
     if python.is_file() and Path(sys.executable) != python:
         os.execv(python, [str(python), "-B", *sys.argv])
