@@ -3,7 +3,6 @@
 import argparse
 import hashlib
 import json
-import os
 import platform
 import sys
 from functools import partial
@@ -11,16 +10,9 @@ from importlib.metadata import version
 from math import log
 from pathlib import Path
 
-# Allow plain Ubuntu python3 to use the project's installed GPU environment.
-if __name__ == "__main__" and sys.prefix == sys.base_prefix:
-    python = Path.home() / ".local/share/progressive-attention/venv/bin/python"
-    if python.is_file() and Path(sys.executable) != python:
-        os.execv(python, [str(python), *sys.argv])
+import _bootstrap  # noqa: F401  Configure Ubuntu before loading Torch and Triton.
 
-sys.dont_write_bytecode = True
-os.environ.setdefault("TRITON_DEFAULT_FP_FUSION", "1")
-sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-
+# isort: split
 import torch
 import triton
 from bench_utils import attention_fp32, cuda_bench, load_capture, quality
@@ -108,8 +100,8 @@ def main():
         "gpu": torch.cuda.get_device_name(),
     }
     if opts.flash == "external":
-        env["flash_attn"] = version("flash-attn")
         flash = flashattention_base(q, k, v)
+        env["flash_attn"] = version("flash-attn")
     else:
         flash = torch_flash(q, k, v)
 
