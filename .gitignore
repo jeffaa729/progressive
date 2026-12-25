@@ -1,5 +1,6 @@
 # Local measurements, environments and caches
 .codex-lab/
+neon_lab/
 .ruff_cache/
 .venv/
 __pycache__/

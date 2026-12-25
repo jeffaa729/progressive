@@ -1,0 +1,10 @@
+__pycache__/
+.build/
+results/*.jsonl
+results/*.log
+results/*.ncu-rep
+results/ncu.csv
+results/down_ncu.csv
+results/down_*.json
+results/down_profile.csv
+results/down_trace.csv
