@@ -1,0 +1,12 @@
+# Local measurements, environments and caches
+.codex-lab/
+neon_lab/
+.ruff_cache/
+.venv/
+__pycache__/
+*.py[cod]
+
+# Local dashboard assets
+benchmarks/attention/dashboard/dashboard.html
+benchmarks/attention/dashboard/history.py
+benchmarks/attention/dashboard/curves.py

@@ -1,0 +1,7 @@
+torch==2.16.0
+triton==3.9.0
+flash-attn==2.8.3.post2
+matplotlib==3.11.2
+plotly==7.2.0
+flashinfer-python==0.6.18
+tokenizers==0.22.2
