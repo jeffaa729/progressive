@@ -25,6 +25,11 @@ def run(module, *args):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
+        "--papers",
+        action="store_true",
+        help="Run the one-query paper accuracy controls separately.",
+    )
+    parser.add_argument(
         "--full", action="store_true", help="Run model quality and decode timing."
     )
     parser.add_argument(
@@ -36,6 +41,11 @@ def main(argv=None):
         "--resume", action="store_true", help="Continue a saved --full quality run."
     )
     options = parser.parse_args(argv)
+    if options.papers:
+        if options.full or options.diagnostics or options.resume:
+            parser.error("--papers runs separately")
+        run("diagnostics.paper_controls")
+        return
     if options.resume and not options.full:
         parser.error("--resume requires --full")
 

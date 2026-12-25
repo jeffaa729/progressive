@@ -26,6 +26,7 @@ from benchmarks.attention.metrics import (
 )
 from kernels.attention._common import GROUPS, PAGE, PAGES, D, DecodeBuffers
 from kernels.attention._pages import PageBuffers, build_index
+from kernels.attention.ablations.block_sparse import sparse
 from kernels.attention.ablations.fixed import fixed
 from kernels.attention.ablations.pilot64 import pilot64
 from kernels.attention.ablations.refine_all import refine_all
@@ -34,7 +35,6 @@ from kernels.attention.dense.flashattention_base import flashattention_base
 from kernels.attention.dense.torch_flash import torch_flash
 from kernels.attention.dense.triton_dense import triton_dense
 from kernels.attention.progressive import FEEDBACK_THRESHOLD, progressive
-from kernels.attention.sparse.block_sparse import sparse
 from kernels.attention.sparse.quest import Quest
 from kernels.attention.sparse.sparq import SparQ
 

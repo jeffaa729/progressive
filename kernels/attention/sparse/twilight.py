@@ -1,8 +1,8 @@
 """Quest + Twilight-style select-then-prune decode (arXiv 2502.02770).
 
 A shared Quest shortlist feeds per-query top-p on asymmetric INT4 keys.
-This implementation uses per-token scales, PyTorch sort and a ragged
-Triton gather. All query-dependent work belongs to the timed invocation.
+The default benchmark uses FTKA bounds and upstream CUDA top-p pruning.
+The diagnostic path retains the original sorted reference for replay.
 """
 
 import torch
@@ -10,6 +10,7 @@ import triton
 import triton.language as tl
 
 from .._common import GROUPS, finish
+from .ftka import prune
 from .quest import Quest
 
 
@@ -41,7 +42,10 @@ def _branch(q, K, V, ids, pages, count, g, split, d, S: tl.constexpr):
     for i in tl.range(split * 32, count, 32 * S):
         t = i + tl.arange(0, 32)
         j = tl.load(ids + t, t < count, 0).to(tl.int32)
-        token = tl.load(pages + j // 16).to(tl.int32) * 16 + j % 16
+        if pages is None:
+            token = j
+        else:
+            token = tl.load(pages + j // 16).to(tl.int32) * 16 + j % 16
         off = (token[:, None] * 8 + g) * 128 + d[None, :]
         k = tl.load(K + off, (t < count)[:, None], 0.0).to(tl.float32)
         v = tl.load(V + off, (t < count)[:, None], 0.0).to(tl.float32)
@@ -62,7 +66,10 @@ def _ragged(
     split = tl.program_id(0) // 8
     d = tl.arange(0, 128)
     q = Q + g * 256 + d
-    pages = PAGES + g * (N // 16)
+    if PAGES is None:
+        pages = None
+    else:
+        pages = PAGES + g * (N // 16)
     ids = IDS + 2 * g * N
     c = COUNTS + 2 * g
     a = tl.load(q).to(tl.float32) * 0.08838834764831845
@@ -73,8 +80,9 @@ def _ragged(
 
 
 class Twilight(Quest):
-    def __init__(self, q, k, v, splits=8, warps=2):
+    def __init__(self, q, k, v, splits=8, warps=2, *, selector=None):
         super().__init__(q, k, v, splits, warps)
+        self.selector = selector
         self.bias = k.amin(-1)
         self.scale = ((k.amax(-1) - self.bias) / 15).clamp_min(1e-6)
         quant = (
@@ -86,13 +94,16 @@ class Twilight(Quest):
         self.pack = (quant[..., :64] | (quant[..., 64:] << 4)).contiguous()
 
     def select_tokens(self, tokens, p):
-        pages = self.select(tokens)
+        pages = (self.selector or self).select(tokens)
         scores = torch.empty(
             (GROUPS, 2, tokens), device=self.q.device, dtype=torch.float32
         )
         _score[(GROUPS * tokens // 32,)](
             self.q, self.pack, self.scale, self.bias, pages, scores, tokens, num_warps=2
         )
+        if self.selector is not None:
+            ids, counts = prune(self.selector.ops, scores, p)
+            return pages, ids, counts
         sorted_scores, ids = scores.sort(dim=-1, descending=True)
         cdf = sorted_scores.softmax(-1).cumsum(-1)
         counts = ((cdf < p).sum(-1, dtype=torch.int32) + 1).clamp_max(tokens)

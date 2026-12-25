@@ -7,6 +7,8 @@ import statistics
 from pathlib import Path
 from shutil import copyfile
 
+from plotly.offline import get_plotlyjs
+
 from benchmarks.attention.config import LAB, SITE
 
 TASKS = ("passage_retrieval_en", "niah_single_1", "niah_multikey_2")
@@ -125,12 +127,17 @@ def csv_report(result):
 def install_template():
     template = Path(__file__).with_name("dashboard.html")
     if template.is_file():
+        plotly = SITE / "plotly.min.js"
+        if not plotly.is_file():
+            plotly.write_text(get_plotlyjs(), encoding="utf-8")
         copyfile(template, SITE / "index.html")
 
 
 def publish_screen():
     """Keep the one-query screen independent of archived model scores."""
     data = load("screen.json")
+    # Design target at equal measured error, relative to this run's Quest curve.
+    data["target_fraction"] = 0.8
     for row in data["rows"].values():
         row.pop("samples_us")
     SITE.mkdir(parents=True, exist_ok=True)
